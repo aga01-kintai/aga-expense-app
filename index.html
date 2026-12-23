@@ -14,14 +14,29 @@ const controls=()=>{ $('mslogin').disabled=busy; $('mslogout').disabled=busy||!a
 const getMonth=()=>$('month').value;
 const encodedPath=()=>'/me/drive/special/approot:/expense-'+encodeURIComponent(getMonth())+'.json';
 const graphBase='https://graph.microsoft.com/v1.0';
-async function token(){if(!account)throw Error('ログインしてください');try{return (await auth.acquireTokenSilent({account,scopes:['Files.ReadWrite']})).accessToken;}catch(e){return (await auth.acquireTokenPopup({account,scopes:['Files.ReadWrite']})).accessToken;}}
+async function token(){
+  if(!account) throw Error('ログインしてください');
+  try {
+    const result = await auth.acquireTokenSilent({
+      account,
+      scopes:['Files.ReadWrite']
+    });
+    return result.accessToken;
+  } catch(e) {
+    await auth.acquireTokenRedirect({
+      account,
+      scopes:['Files.ReadWrite']
+    });
+    throw Error('認証画面に移動します。戻った後、もう一度保存・読込を押してください。');
+  }
+}
 async function callGraph(method,body){const t=await token();const headers={Authorization:'Bearer '+t};if(body!==undefined)headers['Content-Type']='application/json; charset=utf-8';const url=graphBase+encodedPath()+(method==='PUT'?':/content':'');const r=await fetch(url,{method,headers,body});if(!r.ok){const detail=await r.text();const ex=Error('OneDrive '+r.status+' '+detail.slice(0,240));ex.status=r.status;throw ex;}return r;}
 async function doBusy(fn){if(busy)return;busy=true;controls();try{await fn();}catch(e){console.error(e);status(e.message||String(e),true);}finally{busy=false;controls();}}
 async function initialize(){if(location.origin!==expectedOrigin||location.pathname!==expectedPath){status('ログインはGitHub Pages公開URLで利用してください。現在はローカル入力のみ利用できます。',true);$('mslogin').disabled=true;return;}
 if(!window.msal){status('Microsoft認証ライブラリを読み込めません。インターネット接続を確認してください。',true);$('mslogin').disabled=true;return;}
 auth=new msal.PublicClientApplication({auth:{clientId,authority:'https://login.microsoftonline.com/common',redirectUri:expectedOrigin+expectedPath},cache:{cacheLocation:'sessionStorage'}});
 await auth.initialize();await auth.handleRedirectPromise();account=auth.getAllAccounts()[0]||null;controls();status(account?'ログイン済みです。読込または保存を選択してください。':'Microsoftでログインしてください。');}
-$('mslogin').onclick=()=>doBusy(async()=>{if(!auth)throw Error('認証の初期化が完了していません');const r=await auth.loginPopup({scopes:['User.Read','Files.ReadWrite'],prompt:'select_account'});account=r.account;controls();status('ログインしました。既存データを確認する場合はOneDriveから読込を押してください。');});
+$('mslogin').onclick=()=>doBusy(async()=>{if(!auth)throw Error('認証の初期化が完了していません');await auth.loginRedirect({scopes:['User.Read','Files.ReadWrite'],prompt:'select_account'});});
 $('mslogout').onclick=()=>doBusy(async()=>{await auth.logoutPopup({account,postLogoutRedirectUri:expectedOrigin+expectedPath});account=null;status('ログアウトしました。共有PCの場合はブラウザーのローカルデータにもご注意ください。');});
 $('cloudSave').onclick=()=>doBusy(async()=>{
 if(!getMonth()||!$('person').value.trim())throw Error('氏名と精算月を入力してください');

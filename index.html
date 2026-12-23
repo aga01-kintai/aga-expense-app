@@ -229,61 +229,6 @@ function copySheet(wb,src,name){
 }
 function writeNumber(sheet,addr,value){const c=sheet.getCell(addr);c.value=value;c.numFmt='#,##0;[Red]-#,##0';}
 
-async function addReceiptCircles(bytes,entries,count){
- const zip=await JSZip.loadAsync(bytes);
- const ns='http://schemas.openxmlformats.org/spreadsheetml/2006/main';
- const relNs='http://schemas.openxmlformats.org/package/2006/relationships';
- const officeRel='http://schemas.openxmlformats.org/officeDocument/2006/relationships';
- const drawingRel=officeRel+'/drawing';
- const parse=x=>new DOMParser().parseFromString(x,'application/xml');
- const serialize=x=>new XMLSerializer().serializeToString(x);
- const error=d=>d.getElementsByTagName('parsererror').length>0;
- const wbDoc=parse(await zip.file('xl/workbook.xml').async('string'));
- const relDoc=parse(await zip.file('xl/_rels/workbook.xml.rels').async('string'));
- const map=new Map([...relDoc.documentElement.children].map(x=>[x.getAttribute('Id'),x.getAttribute('Target')]));
- const sheets=[...wbDoc.getElementsByTagNameNS(ns,'sheet')];
- const contentDoc=parse(await zip.file('[Content_Types].xml').async('string'));
- let drawingNum=1;
- while(zip.file('xl/drawings/drawing'+drawingNum+'.xml'))drawingNum++;
- for(let n=1;n<=count;n++){
-  const sheet=sheets.find(x=>x.getAttribute('name')===String(n));if(!sheet)throw Error('Excelシート'+n+'が見つかりません');
-  const rid=sheet.getAttributeNS(officeRel,'id')||sheet.getAttribute('r:id');
-  let target=map.get(rid);if(!target)throw Error('Excelシートの関連付けが見つかりません');
-  target=target.replace(/^\//,'');
-  const sheetPath=target.startsWith('xl/')?target:'xl/'+target.replace(/^\.\.\//,'');
-  const sheetFile=zip.file(sheetPath);if(!sheetFile)throw Error('ExcelシートXMLが見つかりません: '+sheetPath);
-  const doc=parse(await sheetFile.async('string'));if(error(doc))throw Error('ExcelシートのXMLを解析できません');
-  if(doc.getElementsByTagNameNS(ns,'drawing').length)throw Error('シート'+n+'に既存の図形があるため、自動配置を停止しました');
-  const rows=entries.slice((n-1)*20,n*20);
-  if(!rows.length)continue;
-  const drawingName='drawing'+drawingNum+'.xml', drawingPath='xl/drawings/'+drawingName;
-  const xdr='http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing';
-  const a='http://schemas.openxmlformats.org/drawingml/2006/main';
-  let shapes='';
-  for(let i=0;i<rows.length;i++){
-   const row=i+7, id=i+1;
-   shapes+=`<xdr:oneCellAnchor><xdr:from><xdr:col>6</xdr:col><xdr:colOff>10000</xdr:colOff><xdr:row>${row}</xdr:row><xdr:rowOff>10000</xdr:rowOff></xdr:from><xdr:ext cx="190000" cy="170000"/><xdr:sp><xdr:nvSpPr><xdr:cNvPr id="${id}" name="領収書 有 丸 ${n}-${i+1}"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr><a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom><a:noFill/><a:ln w="12700"><a:solidFill><a:srgbClr val="000000"/></a:solidFill></a:ln></xdr:spPr></xdr:sp><xdr:clientData/></xdr:oneCellAnchor>`;
-  }
-  zip.file(drawingPath,`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><xdr:wsDr xmlns:xdr="${xdr}" xmlns:a="${a}">${shapes}</xdr:wsDr>`);
-  const dir=sheetPath.substring(0,sheetPath.lastIndexOf('/'));
-  const base=sheetPath.substring(sheetPath.lastIndexOf('/')+1);
-  const relPath=dir+'/_rels/'+base+'.rels';
-  let sr=zip.file(relPath)?parse(await zip.file(relPath).async('string')):parse(`<Relationships xmlns="${relNs}"/>`);
-  if(error(sr))throw Error('シートの関連付けXMLを解析できません');
-  const ids=[...sr.documentElement.children].map(x=>x.getAttribute('Id'));
-  let r=1;while(ids.includes('rId'+r))r++;
-  const newRel=sr.createElementNS(relNs,'Relationship');newRel.setAttribute('Id','rId'+r);newRel.setAttribute('Type',drawingRel);newRel.setAttribute('Target','../drawings/'+drawingName);sr.documentElement.appendChild(newRel);
-  zip.file(relPath,serialize(sr));
-  const drawing=doc.createElementNS(ns,'drawing');drawing.setAttributeNS('http://www.w3.org/2000/xmlns/','xmlns:r',officeRel);drawing.setAttributeNS(officeRel,'r:id','rId'+r);
-  const ext=doc.getElementsByTagNameNS(ns,'extLst')[0];if(ext)doc.documentElement.insertBefore(drawing,ext);else doc.documentElement.appendChild(drawing);
-  zip.file(sheetPath,serialize(doc));
-  const ctNs='http://schemas.openxmlformats.org/package/2006/content-types';
-  const over=contentDoc.createElementNS(ctNs,'Override');over.setAttribute('PartName','/'+drawingPath);over.setAttribute('ContentType','application/vnd.openxmlformats-officedocument.drawing+xml');contentDoc.documentElement.appendChild(over);
-  drawingNum++;
- }
- zip.file('[Content_Types].xml',serialize(contentDoc));
- return zip.generateAsync({type:'arraybuffer',compression:'DEFLATE'});
-}
 $('templateExcel').addEventListener('click',async()=>{
  const button=$('templateExcel'), file=$('excelTemplate').files[0];
  if(!file){alert('先に「仮払精算書 1.xlsx」を選択してください。');return;}
@@ -329,7 +274,7 @@ $('templateExcel').addEventListener('click',async()=>{
    sh.getCell('G31').value=person;
   }
   report('Excelファイルを作成しています…');
-  const bytes=await wb.xlsx.writeBuffer();const shaped=await addReceiptCircles(bytes,entries,count);const url=URL.createObjectURL(new Blob([shaped],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}));
+  const bytes=await wb.xlsx.writeBuffer();const url=URL.createObjectURL(new Blob([bytes],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}));
   const a=document.createElement('a');a.href=url;a.download='仮払精算書_'+person.replace(/[\\/:*?"<>|]/g,'_')+'_'+month+'.xlsx';document.body.appendChild(a);a.click();a.remove();
   setTimeout(()=>URL.revokeObjectURL(url),60000);
   report('指定様式のExcelを出力しました（'+count+'シート、'+entries.length+'件、積算 '+total.toLocaleString('ja-JP')+'円）。ダウンロードした.xlsxをExcelで確認してください。');

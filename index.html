@@ -67,29 +67,58 @@ const $ = id => document.getElementById(id);
 const setStatus = (text, bad=false) => { $('ocrStatus').textContent=text; $('ocrStatus').style.color=bad?'#a02d36':'#125a36'; };
 let suggestion=null, working=false, workerPromise=null;
 function norm(s){return String(s||'').normalize('NFKC').replace(/\r/g,'').replace(/[ \t\u3000]+/g,' ').trim();}
-function parseReceipt(raw){
- const lines=norm(raw).split('\n').map(x=>x.trim()).filter(Boolean);
- let date='', payee='', amount=null;
- const datePatterns=[/(20\d{2})\s*[年/.-]\s*(\d{1,2})\s*[月/.-]\s*(\d{1,2})\s*日?/,/(\d{2})\s*[年/.-]\s*(\d{1,2})\s*[月/.-]\s*(\d{1,2})\s*日?/];
- for(const line of lines){for(const p of datePatterns){const m=line.match(p);if(m){let y=Number(m[1]);if(y<100)y+=2000;const mo=Number(m[2]),d=Number(m[3]);const dt=new Date(y,mo-1,d);if(dt.getFullYear()===y&&dt.getMonth()===mo-1&&dt.getDate()===d){date=`${y}-${String(mo).padStart(2,'0')}-${String(d).padStart(2,'0')}`;break;}}}if(date)break;}
- const money=/(?:[¥￥]\s*)?([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,8})(?:\s*円)?/g;
- let ranked=[];
- for(const line of lines){if(/電話|TEL|登録番号|インボイス|〒|郵便番号|カード番号|会員番号|注文番号|伝票番号|税率|お釣り|釣銭|預り|消費税|内税|外税|税抜|税額|ポイント|残高|数量|単価|No\.|番号/i.test(line))continue;
-  const strong=/(税込(?:合計|金額)?|合計(?:金額)?|総合計|お支払(?:金額)?|ご請求(?:金額)?|領収金額|決済金額|お買上げ金額|お買い上げ金額|TOTAL|AMOUNT\s*DUE)/i.test(line);
-  const weak=/(金額|現計|現金|お買上げ|お買い上げ)/i.test(line);
-  for(const m of line.matchAll(money)){const v=Number(m[1].replace(/,/g,''));if(!Number.isSafeInteger(v)||v<1||v>100000000)continue;
-   const isDate=/20\d{2}[年/.-]\d{1,2}|\d{1,2}[月/]\d{1,2}/.test(line);
-   if(isDate&&!strong)continue;
-   ranked.push({value:v,score:(strong?100:weak?40:0)+(m[0].includes('¥')||m[0].includes('￥')?10:0)+(line.includes('円')?5:0),line});
+  function parseReceipt(raw){
+    const lines=norm(raw).split('\n').map(x=>x.trim()).filter(Boolean);
+    const flat=lines.join(' ');
+    const validDate=(str)=>{const m=str.match(/(20\d{2})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})/);if(!m)return '';const y=+m[1],mo=+m[2],d=+m[3],dt=new Date(y,mo-1,d);return dt.getFullYear()===y&&dt.getMonth()===mo-1&&dt.getDate()===d?`${y}-${String(mo).padStart(2,'0')}-${String(d).padStart(2,'0')}`:'';};
+    let date='';
+    for(const label of ['請求書発行日','領収日','発行日','取引日','利用日','購入日','注文日']){
+      const idx=lines.findIndex(x=>x.startsWith(label));if(idx<0)continue;
+      date=validDate(lines.slice(idx,idx+3).join(' '));if(date)break;
+    }
+    if(!date){for(const line of lines){date=validDate(line);if(date)break;}}
+    const invalidIssuer=/^(適格請求書|適格簡易請求書|請求書|領収書|領収証|レシート|購入明細|注文情報|発行者|購入者|配送先|税率|小計|合計|価格|税抜|税込|税額|登録番号|電話|TEL|住所|日本|JP|[0-9]|\d+ of \d+)/i;
+    const cleanIssuer=x=>x.replace(/^(発行者|販売者|店舗名|店名|発行元|販売元)\s*[:：]?\s*/,'').trim();
+    let payee='';
+    for(let i=0;i<lines.length;i++){
+      if(!/^(発行者|販売者|店舗名|店名|発行元|販売元)(?:\s|[:：]|$)/.test(lines[i]))continue;
+      const inline=cleanIssuer(lines[i]);
+      const candidate=inline||cleanIssuer(lines[i+1]||'');
+      if(candidate&&!invalidIssuer.test(candidate)&&candidate.length<=80){payee=candidate;break;}
+    }
+    if(!payee){payee=lines.find(x=>!invalidIssuer.test(x)&&/(株式会社|合同会社|有限会社|㈱|（株）|商店|ホテル|ストア|薬局)/.test(x)&&x.length<80)||'';}
+    const yenValues=x=>[...x.matchAll(/[¥￥]\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,8})\s*(?:円)?/g)].map(m=>+m[1].replace(/,/g,''));
+    let amount=null;
+    const top=lines.findIndex(x=>x==='購入明細');
+    const summary=lines.slice(0,top>=0?top:lines.length);
+    const totalLabels=/^(合計|総合計|税込合計|お支払金額|ご請求金額|領収金額|決済金額|TOTAL)(?:\s|[:：]|$)/i;
+    const candidates=[];
+    for(let i=0;i<summary.length;i++){
+      const line=summary[i];if(!totalLabels.test(line))continue;
+      const values=yenValues(line);
+      if(values.length){candidates.push({value:values[values.length-1],score:values.length===1?110:90});continue;}
+      const next=summary.slice(i+1,i+5);
+      const vals=next.flatMap(yenValues);
+      if(vals.length)candidates.push({value:vals[vals.length-1],score:next.length&&next[0].includes('¥')?105:85});
+    }
+    candidates.sort((x,y)=>y.score-x.score||y.value-x.value);
+    if(candidates.length)amount=candidates[0].value;
+    if(amount===null){
+      for(let i=0;i<lines.length;i++){
+        if(!/(税込合計|お支払金額|ご請求金額|総合計)/.test(lines[i]))continue;
+        const vals=lines.slice(i,i+4).flatMap(yenValues);if(vals.length){amount=vals[vals.length-1];break;}
+      }
+    }
+    const product=lines.join(' ');
+    let purpose='';
+    if(/USB|ケーブル|プリンター|マウス|キーボード|文具|コピー用紙|事務用品/i.test(product))purpose='事務用品代';
+    else if(/ガソリン|軽油|給油|燃料|ENEOS|出光/i.test(product))purpose='燃料代';
+    else if(/駐車|パーキング/i.test(product))purpose='駐車代';
+    else if(/ホテル|宿泊|旅館/i.test(product))purpose='宿泊費';
+    else if(/高速道路|通行料|ETC/i.test(product))purpose='通行料';
+    else if(/工具|ボルト|ナット|電線|材料/i.test(product))purpose='材料工具代';
+    return {date,payee,amount,purpose,lines};
   }
- }
- ranked.sort((a,b)=>b.score-a.score||b.value-a.value);if(ranked.length&&ranked[0].score>=40)amount=ranked[0].value;
- const excluded=/^(領収書|領収証|レシート|請求書|納品書|ご利用明細|お買い上げ|お買上げ|発行日|日付|電話|TEL|〒|住所|登録番号|No\.|合計|税込|金額|ありがとう|ご利用|商品|品名|単価|数量|現金|お支払)/i;
- const issuer=lines.slice(0,10).filter(x=>x.length>=2&&x.length<=55&&!excluded.test(x)&&!/^\d|^[¥￥]/.test(x)&&!/(https?:|www\.|@|20\d{2}[年/.-]|\d{2,4}-\d{2,4}-\d{3,4})/i.test(x));
- const corporate=issuer.find(x=>/(株式会社|有限会社|合同会社|㈱|\(株\)|（株）|商店|ホテル|薬局|ストア|交通|タクシー)/.test(x));
- payee=corporate||issuer[0]||'';
- return {date,payee,amount,lines,uncertain:ranked.length===0||ranked[0]?.score<100};
-}
 async function ocrImage(input){
  if(!window.Tesseract)throw Error('OCRライブラリを読み込めません。通信状況を確認してください。');
  if(!workerPromise)workerPromise=window.Tesseract.createWorker(['jpn','eng'],1,{logger:m=>{if(m.status==='recognizing text')setStatus('文字を認識中 '+Math.round((m.progress||0)*100)+'%');}}).catch(e=>{workerPromise=null;throw e;});
@@ -115,7 +144,7 @@ $('ocrStart').addEventListener('click',async()=>{
  const isPdf=file.type==='application/pdf'||file.name.toLowerCase().endsWith('.pdf');
  const text=isPdf?await pdfTextOrImage(file):await ocrImage(file);
  $('ocrText').value=text; suggestion=parseReceipt(text);
- const a=suggestion; $('ocrCandidates').textContent='候補：日付 '+(a.date||'不明')+' / 支払先 '+(a.payee||'不明')+' / 税込金額 '+(a.amount===null?'不明':a.amount.toLocaleString('ja-JP')+'円');
+ const a=suggestion; $('ocrCandidates').textContent='候補：日付 '+(a.date||'不明')+' / 支払先 '+(a.payee||'不明')+' / 税込金額 '+(a.amount===null?'不明':a.amount.toLocaleString('ja-JP')+'円')+' / 用途候補 '+(a.purpose||'未判定');
  $('ocrApply').disabled=!(a.date||a.payee||a.amount!==null);
  setStatus('読取が完了しました。候補を確認し、必要なら「候補を入力欄に反映」を押してください。');
  }catch(e){console.error(e);setStatus('OCRエラー：'+(e.message||String(e))+'。手入力で登録できます。',true);}finally{working=false;$('ocrStart').disabled=false;}
@@ -123,7 +152,7 @@ $('ocrStart').addEventListener('click',async()=>{
 $('ocrApply').addEventListener('click',()=>{
  if(!suggestion)return;const a=suggestion;
  if(!confirm('OCR候補を日付・支払先・税込金額の入力欄へ反映します。既存の入力は上書きされます。よろしいですか？'))return;
- if(a.date)$('date').value=a.date;if(a.payee)$('payee').value=a.payee;if(a.amount!==null)$('amount').value=a.amount;
+ if(a.date)$('date').value=a.date;if(a.payee)$('payee').value=a.payee;if(a.amount!==null)$('amount').value=a.amount;if(a.purpose)$('purpose').value=a.purpose;
  $('receipt').value='有';setStatus('候補を反映しました。領収書と照合し、必要な箇所を修正してから「明細を追加」を押してください。');
 });
 })();
